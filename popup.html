@@ -98,6 +98,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 10px;
       padding: 10px 12px;
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -105,12 +106,35 @@
       cursor: pointer;
     }
 
+    .toggle-row.is-disabled {
+      opacity: 0.65;
+      cursor: default;
+    }
+
+    .toggle-text {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .site-host {
+      font-size: 12px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+
     .toggle-row input[type="checkbox"] {
       width: 18px;
       height: 18px;
+      flex: 0 0 auto;
       margin: 0;
       accent-color: var(--accent);
       cursor: pointer;
+    }
+
+    .toggle-row input[type="checkbox"]:disabled {
+      cursor: default;
     }
 
     label.block-label {
@@ -140,21 +164,6 @@
       margin: 4px 0 0;
       font-size: 11px;
       color: var(--muted);
-    }
-
-    .secondary-btn {
-      margin-top: 6px;
-      padding: 6px 10px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      background: transparent;
-      color: var(--text);
-      font: 12px/1.2 inherit;
-      cursor: pointer;
-    }
-
-    .secondary-btn:hover {
-      background: var(--surface);
     }
 
     .actions {
@@ -195,9 +204,12 @@
 
   <form id="settings-form" novalidate>
     <div class="field">
-      <label class="toggle-row" for="enabled">
-        <span>Enable auto-switching</span>
-        <input id="enabled" type="checkbox">
+      <label id="site-toggle-row" class="toggle-row" for="site-enabled">
+        <span class="toggle-text">
+          <span>Enabled for this site</span>
+          <span id="site-host" class="site-host">Loading…</span>
+        </span>
+        <input id="site-enabled" type="checkbox">
       </label>
     </div>
 
@@ -211,7 +223,6 @@
       <label class="block-label" for="excludedDomains">Excluded hostnames (comma-separated)</label>
       <textarea id="excludedDomains" placeholder="example.com, m.youtube.com"></textarea>
       <p class="hint">Subdomains match automatically. localhost and 127.0.0.1 are always excluded.</p>
-      <button id="exclude-current" class="secondary-btn" type="button" hidden></button>
     </div>
 
     <div class="actions">

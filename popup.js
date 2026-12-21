@@ -1,16 +1,16 @@
 (() => {
   const DEFAULT_SETTINGS = {
-    enabled: true,
     breakpoint: 600,
     excludedDomains: []
   };
   const BUILTIN_EXCLUDED_DOMAINS = ["localhost", "127.0.0.1"];
 
   const form = document.getElementById("settings-form");
-  const enabledInput = document.getElementById("enabled");
+  const siteToggleRow = document.getElementById("site-toggle-row");
+  const siteEnabledInput = document.getElementById("site-enabled");
+  const siteHostEl = document.getElementById("site-host");
   const breakpointInput = document.getElementById("breakpoint");
   const excludedInput = document.getElementById("excludedDomains");
-  const excludeCurrentBtn = document.getElementById("exclude-current");
   const statusBadge = document.getElementById("status-badge");
   const feedbackEl = document.getElementById("feedback");
 
@@ -54,6 +54,17 @@
     return hostname;
   }
 
+  function canonicalSiteDomain(hostname) {
+    if (typeof hostname !== "string" || !hostname) {
+      return null;
+    }
+    const lower = hostname.toLowerCase();
+    if (lower.startsWith("www.") && lower.split(".").length >= 3) {
+      return lower.slice(4);
+    }
+    return lower;
+  }
+
   function parseExcludedDomains(input) {
     const rawList = Array.isArray(input)
       ? input
@@ -87,6 +98,15 @@
     }
   }
 
+  function isBuiltinLocal(hostname) {
+    if (!hostname) {
+      return false;
+    }
+    return BUILTIN_EXCLUDED_DOMAINS.some(
+      (domain) => hostname === domain || hostname.endsWith(`.${domain}`)
+    );
+  }
+
   function isHostnameExcluded(hostname, excludedDomains) {
     if (!hostname) {
       return true;
@@ -102,18 +122,31 @@
     feedbackEl.classList.toggle("error", Boolean(isError));
   }
 
-  function updateExcludeCurrentButton(excludedDomains) {
-    if (!activeHostname || isHostnameExcluded(activeHostname, excludedDomains)) {
-      excludeCurrentBtn.hidden = true;
+  function syncSiteToggle(excludedDomains) {
+    if (!activeHostname) {
+      siteEnabledInput.checked = false;
+      siteEnabledInput.disabled = true;
+      siteToggleRow.classList.add("is-disabled");
+      siteHostEl.textContent = "Not available on this page";
       return;
     }
-    excludeCurrentBtn.textContent = `Exclude ${activeHostname}`;
-    excludeCurrentBtn.hidden = false;
+    if (isBuiltinLocal(activeHostname)) {
+      siteEnabledInput.checked = false;
+      siteEnabledInput.disabled = true;
+      siteToggleRow.classList.add("is-disabled");
+      siteHostEl.textContent = `${activeHostname} (always excluded)`;
+      return;
+    }
+    const siteDomain = canonicalSiteDomain(activeHostname);
+    siteEnabledInput.disabled = false;
+    siteToggleRow.classList.remove("is-disabled");
+    siteHostEl.textContent = siteDomain;
+    siteEnabledInput.checked = !isHostnameExcluded(activeHostname, excludedDomains);
   }
 
-  function refreshStatusBadge(enabled) {
-    if (!enabled) {
-      statusBadge.textContent = "Disabled";
+  function refreshStatusBadge(excludedDomains) {
+    if (activeHostname && isHostnameExcluded(activeHostname, excludedDomains)) {
+      statusBadge.textContent = "Off for this site";
       statusBadge.dataset.state = "off";
       return;
     }
@@ -141,7 +174,6 @@
   function loadInitialState() {
     chrome.storage.local.get(DEFAULT_SETTINGS, (stored) => {
       void chrome.runtime.lastError;
-      const enabled = stored ? Boolean(stored.enabled) : DEFAULT_SETTINGS.enabled;
       const breakpoint =
         stored && Number.isInteger(stored.breakpoint)
           ? stored.breakpoint
@@ -150,7 +182,6 @@
         stored ? stored.excludedDomains : DEFAULT_SETTINGS.excludedDomains
       );
 
-      enabledInput.checked = enabled;
       breakpointInput.value = String(breakpoint);
       excludedInput.value = excludedDomains.join(", ");
 
@@ -159,42 +190,39 @@
         const activeTab = Array.isArray(tabs) && tabs.length > 0 ? tabs[0] : null;
         activeTabId = activeTab && typeof activeTab.id === "number" ? activeTab.id : null;
         activeHostname = activeTab ? extractHttpHostname(activeTab.url) : null;
-        updateExcludeCurrentButton(excludedDomains);
-        refreshStatusBadge(enabled);
+        syncSiteToggle(excludedDomains);
+        refreshStatusBadge(excludedDomains);
       });
     });
   }
 
-  enabledInput.addEventListener("change", () => {
-    const enabled = enabledInput.checked;
-    chrome.storage.local.set({ enabled }, () => {
-      if (chrome.runtime.lastError) {
-        setFeedback("Failed to save toggle.", true);
-        return;
-      }
-      setFeedback(enabled ? "Enabled" : "Disabled");
-      refreshStatusBadge(enabled);
-    });
-  });
-
-  excludeCurrentBtn.addEventListener("click", () => {
-    if (!activeHostname) {
+  siteEnabledInput.addEventListener("change", () => {
+    if (!activeHostname || isBuiltinLocal(activeHostname)) {
       return;
     }
-    const excludedDomains = parseExcludedDomains([
-      ...parseExcludedDomains(excludedInput.value),
-      activeHostname
-    ]);
-    chrome.storage.local.set({ excludedDomains }, () => {
-      if (chrome.runtime.lastError) {
-        setFeedback("Failed to update exclusions.", true);
-        return;
+    const desiredEnabled = siteEnabledInput.checked;
+    chrome.runtime.sendMessage(
+      {
+        type: "SET_SITE_ENABLED",
+        tabId: activeTabId,
+        hostname: activeHostname,
+        enabled: desiredEnabled
+      },
+      (response) => {
+        if (chrome.runtime.lastError || !response || !response.ok) {
+          siteEnabledInput.checked = !desiredEnabled;
+          setFeedback("Failed to update site setting.", true);
+          return;
+        }
+        const nextExcluded = parseExcludedDomains(response.excludedDomains);
+        excludedInput.value = nextExcluded.join(", ");
+        syncSiteToggle(nextExcluded);
+        refreshStatusBadge(nextExcluded);
+        setFeedback(
+          `${response.enabled ? "On" : "Off"} for ${response.siteDomain}`
+        );
       }
-      excludedInput.value = excludedDomains.join(", ");
-      updateExcludeCurrentButton(excludedDomains);
-      setFeedback(`Excluded ${activeHostname}`);
-      refreshStatusBadge(enabledInput.checked);
-    });
+    );
   });
 
   form.addEventListener("submit", (event) => {
@@ -212,12 +240,10 @@
       return;
     }
 
-    const enabled = enabledInput.checked;
     const excludedDomains = parseExcludedDomains(excludedInput.value);
 
     chrome.storage.local.set(
       {
-        enabled,
         breakpoint: parsedBreakpoint,
         excludedDomains
       },
@@ -228,8 +254,8 @@
         }
         breakpointInput.value = String(parsedBreakpoint);
         excludedInput.value = excludedDomains.join(", ");
-        updateExcludeCurrentButton(excludedDomains);
-        refreshStatusBadge(enabled);
+        syncSiteToggle(excludedDomains);
+        refreshStatusBadge(excludedDomains);
         setFeedback("Saved");
       }
     );

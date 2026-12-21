@@ -6,7 +6,6 @@ const DESKTOP_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const BUILTIN_EXCLUDED_DOMAINS = ["localhost", "127.0.0.1"];
 const DEFAULT_SETTINGS = {
-  enabled: true,
   breakpoint: 600,
   excludedDomains: []
 };
@@ -160,10 +159,20 @@ function registrableSiteKey(hostname) {
   return parts.slice(-2).join(".");
 }
 
+function canonicalSiteDomain(hostname) {
+  if (typeof hostname !== "string" || !hostname) {
+    return null;
+  }
+  const lower = hostname.toLowerCase();
+  if (lower.startsWith("www.") && lower.split(".").length >= 3) {
+    return lower.slice(4);
+  }
+  return lower;
+}
+
 async function getSettings() {
   const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
   return {
-    enabled: Boolean(stored.enabled),
     breakpoint: parseBreakpoint(stored.breakpoint),
     excludedDomains: parseExcludedDomains(stored.excludedDomains)
   };
@@ -175,9 +184,9 @@ function enqueueDnr(task) {
   return run;
 }
 
-function syncDnrRule(enabled, isWide, userExcludedDomains) {
+function syncDnrRule(isWide, userExcludedDomains) {
   return enqueueDnr(async () => {
-    if (enabled && isWide) {
+    if (isWide) {
       await chrome.declarativeNetRequest.updateDynamicRules({
         removeRuleIds: [DESKTOP_RULE_ID],
         addRules: [
@@ -235,7 +244,7 @@ async function handleViewportState(message, sender) {
   const prevState = sessionData[tabKey];
 
   // Ensure DNR rules reflect the new state before any reload fires.
-  await syncDnrRule(settings.enabled, isWide, settings.excludedDomains);
+  await syncDnrRule(isWide, settings.excludedDomains);
 
   const modeChanged = Boolean(prevState && prevState.mode && prevState.mode !== newMode);
   const hostname = extractHttpHostname(message.url || (sender.tab ? sender.tab.url : ""));
@@ -244,7 +253,7 @@ async function handleViewportState(message, sender) {
     hostname,
     getEffectiveExcludedDomains(settings.excludedDomains)
   );
-  const allowedSite = settings.enabled && !excluded;
+  const allowedSite = !excluded;
   const notTyping = !hasFocusedInput;
   const now = Date.now();
   const cooldownOk =
@@ -302,6 +311,69 @@ async function handleViewportState(message, sender) {
   };
 }
 
+async function handleSetSiteEnabled(message) {
+  const hostname = normalizeDomainEntry(message.hostname);
+  if (!hostname || isHostnameExcluded(hostname, BUILTIN_EXCLUDED_DOMAINS)) {
+    return { ok: false, error: "Cannot toggle built-in local or invalid hostname" };
+  }
+
+  const enabled = Boolean(message.enabled);
+  const siteDomain = canonicalSiteDomain(hostname);
+  const settings = await getSettings();
+
+  let nextExcluded;
+  if (!enabled) {
+    nextExcluded = parseExcludedDomains([...settings.excludedDomains, siteDomain]);
+  } else {
+    nextExcluded = settings.excludedDomains.filter(
+      (domain) => !(domain === hostname || hostname.endsWith(`.${domain}`))
+    );
+  }
+
+  await chrome.storage.local.set({ excludedDomains: nextExcluded });
+
+  const tabId = message.tabId;
+  const hasTabId = typeof tabId === "number" && tabId >= 0;
+  const sessionKeys = [GLOBAL_MODE_KEY];
+  if (hasTabId) {
+    sessionKeys.push(tabStateKey(tabId));
+  }
+  const sessionData = await chrome.storage.session.get(sessionKeys);
+  const tabState = hasTabId ? sessionData[tabStateKey(tabId)] : null;
+  const isWide =
+    tabState && tabState.mode
+      ? tabState.mode === "wide"
+      : sessionData[GLOBAL_MODE_KEY] === "wide";
+
+  // Ensure DNR rules reflect the updated exclusion list before any reload fires.
+  await syncDnrRule(isWide, nextExcluded);
+
+  let reloaded = false;
+  if (hasTabId && isWide) {
+    const now = Date.now();
+    await chrome.storage.session.set({
+      [tabStateKey(tabId)]: {
+        mode: tabState && tabState.mode ? tabState.mode : "wide",
+        lastReloadAt: now
+      }
+    });
+    try {
+      await chrome.tabs.reload(tabId, { bypassCache: false });
+      reloaded = true;
+    } catch (_) {
+      // Tab may have closed or navigated away before reload executed.
+    }
+  }
+
+  return {
+    ok: true,
+    siteDomain,
+    enabled,
+    excludedDomains: nextExcluded,
+    reloaded
+  };
+}
+
 async function handleGetStatus(tabId) {
   const keys = [GLOBAL_MODE_KEY];
   const hasTabId = typeof tabId === "number" && tabId >= 0;
@@ -337,6 +409,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "SET_SITE_ENABLED") {
+    handleSetSiteEnabled(message)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+  }
+
   if (message.type === "GET_STATUS") {
     handleGetStatus(message.tabId)
       .then(sendResponse)
@@ -352,25 +431,22 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== "local" || (!changes.enabled && !changes.excludedDomains)) {
+  if (areaName !== "local" || !changes.excludedDomains) {
     return;
   }
   Promise.all([getSettings(), chrome.storage.session.get(GLOBAL_MODE_KEY)])
     .then(([settings, sessionData]) => {
       const isWide = sessionData[GLOBAL_MODE_KEY] === "wide";
-      return syncDnrRule(settings.enabled, isWide, settings.excludedDomains);
+      return syncDnrRule(isWide, settings.excludedDomains);
     })
     .catch(() => {});
 });
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.local
-    .get(["enabled", "breakpoint", "excludedDomains"])
+    .get(["breakpoint", "excludedDomains"])
     .then(async (stored) => {
       const updates = {};
-      if (stored.enabled === undefined) {
-        updates.enabled = DEFAULT_SETTINGS.enabled;
-      }
       if (stored.breakpoint === undefined) {
         updates.breakpoint = DEFAULT_SETTINGS.breakpoint;
       }
@@ -380,21 +456,7 @@ chrome.runtime.onInstalled.addListener(() => {
       if (Object.keys(updates).length > 0) {
         await chrome.storage.local.set(updates);
       }
-      const settings = await getSettings();
-      if (!settings.enabled) {
-        await syncDnrRule(false, false, settings.excludedDomains);
-      }
-    })
-    .catch(() => {});
-});
-
-chrome.runtime.onStartup.addListener(() => {
-  getSettings()
-    .then((settings) => {
-      if (!settings.enabled) {
-        return syncDnrRule(false, false, settings.excludedDomains);
-      }
-      return undefined;
+      await chrome.storage.local.remove("enabled");
     })
     .catch(() => {});
 });

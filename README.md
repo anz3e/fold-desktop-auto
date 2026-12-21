@@ -8,7 +8,7 @@ A minimal, zero-dependency Manifest V3 Chromium extension for Vivaldi on Android
 2. Open Vivaldi, tap the Extensions icon on the address bar, and choose **Manage Extensions** (or navigate to `chrome://extensions`).
 3. Toggle **Developer mode** on in the top-right corner.
 4. Tap **Load unpacked** and select `fold-desktop-auto.zip` directly (or extract it first to a `fold-desktop-auto` folder and select that folder).
-5. Open **Fold Desktop Auto** from the Extensions menu to toggle auto-switching, adjust the width breakpoint (default `600` CSS px), or manage comma-separated excluded hostnames.
+5. Open **Fold Desktop Auto** from the Extensions menu to turn auto-switching on or off for the current site, adjust the width breakpoint (default `600` CSS px), or manage comma-separated excluded hostnames. To disable the extension on all sites, turn it off in Vivaldi's **Manage Extensions** page.
 
 ## Technical Note: Headers vs. Virtual Layout Viewport
 
