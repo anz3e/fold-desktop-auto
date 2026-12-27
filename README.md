@@ -1,6 +1,6 @@
 # Fold Desktop Auto
 
-A minimal, zero-dependency Manifest V3 Chromium extension for Vivaldi on Android (foldable phones) that automatically switches between desktop and mobile HTTP request headers when the viewport crosses a width breakpoint.
+A minimal, zero-dependency Manifest V3 Chromium extension for Vivaldi on Android (foldable phones) that automatically switches between desktop and mobile mode when you fold or unfold.
 
 ## Sideloading in Vivaldi for Android (8.2+)
 
@@ -10,15 +10,16 @@ A minimal, zero-dependency Manifest V3 Chromium extension for Vivaldi on Android
 4. Tap **Load unpacked** and select `fold-desktop-auto.zip` directly (or extract it first to a `fold-desktop-auto` folder and select that folder).
 5. Open **Fold Desktop Auto** from the Extensions menu to turn auto-switching on or off for the current site, adjust the width breakpoint (default `600` CSS px), or manage comma-separated excluded hostnames. To disable the extension on all sites, turn it off in Vivaldi's **Manage Extensions** page.
 
-## Technical Note: Headers vs. Virtual Layout Viewport
+## How it decides
 
-This extension uses `chrome.declarativeNetRequest` to modify HTTP request headers (`User-Agent`, `Sec-CH-UA-Mobile`, and `Sec-CH-UA-Platform`) for `main_frame` and `sub_frame` requests when the screen is at or above the configured breakpoint. It does **not** alter Chromium's native virtual layout viewport override (unlike Vivaldi's built-in "Desktop site" toggle, which also forces a wider virtual layout viewport). When the viewport narrows below the breakpoint, the dynamic rule is removed so Vivaldi sends its default mobile headers untouched.
+Desktop mode is on when both the browser window and the screen's shorter side are at least the breakpoint (default `600`). The page's layout width is deliberately ignored, because a desktop page can be 980px wide on a folded phone. A folded phone turned sideways therefore stays in mobile mode.
+
+In desktop mode the extension sets the `User-Agent` and `Sec-CH-UA-*` request headers with `chrome.declarativeNetRequest`, and gives page scripts the same desktop `navigator.userAgent`, `platform` and `userAgentData`. It does **not** change Chromium's virtual layout viewport, and it cannot flip Vivaldi's own "Desktop site" toggle, so that toggle keeps showing off.
 
 ## Built-in Safeguards
 
-- **Debounced transitions:** `resize` and `matchMedia` `change` events are debounced by `400` ms so folding or unfolding only triggers one update.
-- **No initial-load reload:** tabs only reload when a previously recorded mode (`wide` or `narrow`) changes.
-- **Typing protection:** reloads are skipped while focus is inside an `input`, `textarea`, `select`, or `contenteditable` element (including open shadow DOM).
-- **Reload loop guard:** at least `1500` ms must pass between automatic reloads on the same tab.
-- **Scroll-position preservation:** before an automatic reload, captures the visible heading/paragraph anchor (with a scroll-percentage fallback) in per-tab session storage so it survives mobile/desktop redirects (such as `m.` to `www.`), retries briefly for lazy-loaded content, and cancels immediately if you touch or scroll.
-- **Exclusions:** `localhost` and `127.0.0.1` are always excluded, and user-excluded hostnames automatically match their subdomains.
+- **Reload only when needed:** a tab reloads only if it was loaded in the other mode, and only while it is on screen. Background tabs catch up when you open them.
+- **Reload loop guard:** at most 3 automatic reloads per tab in 30 seconds.
+- **Your work is kept:** the reload waits while you are in a text field, have unsent text or changed form fields, or have unfinished video or audio with sound. It also skips pages reached by submitting a form. Reload by hand to apply the new mode sooner. Players and forms inside embedded frames are not detected.
+- **Scroll-position preservation:** before an automatic reload, remembers the visible heading or paragraph (with a scroll-percentage fallback), survives `m.` to `www.` redirects, retries briefly for lazy-loaded content, and cancels if you touch or scroll.
+- **Exclusions:** `localhost` and `127.0.0.1` are always excluded, and excluded hostnames also match their subdomains.

@@ -5,6 +5,7 @@
   const STABLE_ANCHOR_MAX_AGE_MS = 10000;
   const MAX_TEXT_CANDIDATES = 1500;
   const RESTORE_TOP_OFFSET_PX = 72;
+  const RELOAD_WAIT_MS = 10000;
   const BLOCK_TAGS = new Set([
     "p",
     "h1",
@@ -25,7 +26,14 @@
   ]);
 
   let breakpoint = DEFAULT_BREAKPOINT;
-  let currentMql = null;
+  let currentMqls = [];
+  // Whether this document was requested with desktop headers. Unknown until
+  // the background answers the first report.
+  let loadedWide = null;
+  let reportInFlight = false;
+  let reportAgain = false;
+  let reloading = false;
+  const editedFields = new Set();
   let debounceTimer = null;
   let scrollDebounceTimer = null;
   let lastStableAnchor = null;
@@ -49,6 +57,48 @@
     return document.scrollingElement || document.documentElement;
   }
 
+  // Measured from the screen and window, never from the page's layout
+  // viewport: a desktop page can be 980px wide on a folded phone.
+  function isDeviceWide() {
+    const screenWidth = window.screen.width;
+    const shortSide = Math.min(screenWidth, window.screen.height);
+    const windowWidth = window.outerWidth;
+    const width = windowWidth > 0 ? Math.min(windowWidth, screenWidth) : screenWidth;
+    return shortSide >= breakpoint && width >= breakpoint;
+  }
+
+  function hasUnsavedInput() {
+    for (const el of editedFields) {
+      if (!el.isConnected) {
+        editedFields.delete(el);
+        continue;
+      }
+      if (el.isContentEditable) {
+        if (normalizeText(el.textContent)) {
+          return true;
+        }
+      } else if (el.type === "checkbox" || el.type === "radio") {
+        if (el.checked !== el.defaultChecked) {
+          return true;
+        }
+      } else if (el.tagName === "SELECT") {
+        if (Array.from(el.options).some((o) => o.selected !== o.defaultSelected)) {
+          return true;
+        }
+      } else if (el.value && el.value !== el.defaultValue) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Sound that has started and not finished would lose its place.
+  function hasUnfinishedMedia() {
+    return Array.from(document.querySelectorAll("video, audio")).some(
+      (media) => !media.muted && !media.ended && media.currentTime > 0
+    );
+  }
+
   function isInputFocused() {
     let el = document.activeElement;
     while (el && el.shadowRoot && el.shadowRoot.activeElement) {
@@ -58,8 +108,10 @@
       return false;
     }
     const tag = typeof el.tagName === "string" ? el.tagName.toLowerCase() : "";
+    if (tag === "input") {
+      return !["button", "submit", "reset", "checkbox", "radio", "range", "image"].includes(el.type);
+    }
     return (
-      tag === "input" ||
       tag === "textarea" ||
       tag === "select" ||
       Boolean(el.isContentEditable)
@@ -311,30 +363,64 @@
     });
   }
 
+  function whenDomReady(callback) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", callback, { once: true });
+    } else {
+      callback();
+    }
+  }
+
   function reportViewportState() {
-    const isWide = currentMql
-      ? currentMql.matches
-      : window.matchMedia(`(min-width: ${breakpoint}px)`).matches;
+    // One report at a time, so loadedWide is settled before the next one.
+    if (reportInFlight) {
+      reportAgain = true;
+      return;
+    }
+
+    const isWide = isDeviceWide();
+    const canReload =
+      !reloading && !isInputFocused() && !hasUnsavedInput() && !hasUnfinishedMedia();
+    const willSwitch = loadedWide !== null && loadedWide !== isWide;
 
     try {
-      const result = chrome.runtime.sendMessage({
-        type: "VIEWPORT_STATE",
-        isWide,
-        url: location.href,
-        hasFocusedInput: isInputFocused(),
-        scrollAnchor: getBestScrollAnchor()
-      });
-      if (result && typeof result.then === "function") {
-        result
-          .then((response) => {
-            if (response && response.restoreScroll) {
-              restoreScrollPosition(response.restoreScroll);
+      reportInFlight = true;
+      chrome.runtime.sendMessage(
+        {
+          type: "VIEWPORT_STATE",
+          isWide,
+          loadedWide,
+          visible: document.visibilityState === "visible",
+          canReload,
+          url: location.href,
+          scrollAnchor: willSwitch ? getBestScrollAnchor() : null
+        },
+        (response) => {
+          void chrome.runtime.lastError;
+          reportInFlight = false;
+          if (response && response.ok) {
+            loadedWide = response.loadedWide;
+            if (response.restoreScroll) {
+              whenDomReady(() => restoreScrollPosition(response.restoreScroll));
             }
-          })
-          .catch(() => {});
-      }
+            // This page stays on screen until the new one arrives. Do not let
+            // further resize events restart the load.
+            if (response.reloaded) {
+              reloading = true;
+              setTimeout(() => {
+                reloading = false;
+              }, RELOAD_WAIT_MS);
+            }
+          }
+          if (reportAgain) {
+            reportAgain = false;
+            scheduleReport();
+          }
+        }
+      );
     } catch (_) {
       // Ignore errors if the extension context was invalidated.
+      reportInFlight = false;
     }
   }
 
@@ -348,33 +434,70 @@
     }, DEBOUNCE_MS);
   }
 
-  function bindMediaQuery(nextBreakpoint) {
-    if (currentMql) {
-      currentMql.removeEventListener("change", scheduleReport);
+  // Retries a switch that was held back while you were typing or watching.
+  function retryIfPending() {
+    if (loadedWide !== null && loadedWide !== isDeviceWide()) {
+      scheduleReport();
+    }
+  }
+
+  function bindMediaQueries(nextBreakpoint) {
+    for (const mql of currentMqls) {
+      mql.removeEventListener("change", scheduleReport);
     }
     breakpoint = parseBreakpoint(nextBreakpoint);
-    currentMql = window.matchMedia(`(min-width: ${breakpoint}px)`);
-    currentMql.addEventListener("change", scheduleReport);
+    currentMqls = [
+      window.matchMedia(`(min-width: ${breakpoint}px)`),
+      window.matchMedia(`(min-device-width: ${breakpoint}px)`)
+    ];
+    for (const mql of currentMqls) {
+      mql.addEventListener("change", scheduleReport);
+    }
   }
 
   window.addEventListener("resize", scheduleReport, { passive: true });
   window.addEventListener("scroll", scheduleAnchorCapture, { passive: true });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) {
+      scheduleReport();
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      scheduleReport();
+    }
+  });
+  document.addEventListener(
+    "input",
+    (event) => {
+      const target = event.composedPath()[0];
+      if (event.isTrusted && target && target.nodeType === 1) {
+        editedFields.add(target);
+      }
+    },
+    true
+  );
+  document.addEventListener("focusout", retryIfPending, true);
+  document.addEventListener("ended", retryIfPending, true);
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName === "local" && changes.breakpoint) {
-      bindMediaQuery(changes.breakpoint.newValue);
+      bindMediaQueries(changes.breakpoint.newValue);
       scheduleReport();
     }
   });
 
+  function start(storedBreakpoint) {
+    bindMediaQueries(storedBreakpoint);
+    reportViewportState();
+  }
+
   try {
     chrome.storage.local.get({ breakpoint: DEFAULT_BREAKPOINT }, (stored) => {
       void chrome.runtime.lastError;
-      bindMediaQuery(stored ? stored.breakpoint : DEFAULT_BREAKPOINT);
-      reportViewportState();
+      start(stored ? stored.breakpoint : DEFAULT_BREAKPOINT);
     });
   } catch (_) {
-    bindMediaQuery(DEFAULT_BREAKPOINT);
-    reportViewportState();
+    start(DEFAULT_BREAKPOINT);
   }
 })();

@@ -1,20 +1,33 @@
 const DESKTOP_RULE_ID = 1;
-const RELOAD_COOLDOWN_MS = 1500;
-const SCROLL_RESTORE_TTL_MS = 15000;
+const UA_SCRIPT_ID = "desktop-ua";
+const RELOAD_WINDOW_MS = 30000;
+const MAX_RELOADS_PER_WINDOW = 3;
+const PENDING_RELOAD_TTL_MS = 15000;
 const MULTI_PART_SLDS = new Set(["co", "com", "org", "net", "gov", "edu", "ac"]);
-const DESKTOP_UA =
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const BUILTIN_EXCLUDED_DOMAINS = ["localhost", "127.0.0.1"];
 const DEFAULT_SETTINGS = {
   breakpoint: 600,
   excludedDomains: []
 };
-const GLOBAL_MODE_KEY = "lastGlobalMode";
 
-let dnrQueue = Promise.resolve();
+// Every change to the header rule or per-tab state runs through this queue,
+// so two tabs reporting at once cannot interleave.
+let stateQueue = Promise.resolve();
 
 function tabStateKey(tabId) {
   return `tab_${tabId}`;
+}
+
+function postStateKey(tabId) {
+  return `post_${tabId}`;
+}
+
+// Same Chrome major version as the running browser, so headers and page
+// scripts agree and the version never goes stale.
+function desktopUserAgent() {
+  const match = /Chrome\/(\d+)/.exec(navigator.userAgent || "");
+  const major = match ? match[1] : "150";
+  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
 function parseBreakpoint(value) {
@@ -178,53 +191,91 @@ async function getSettings() {
   };
 }
 
-function enqueueDnr(task) {
-  const run = dnrQueue.then(task, task);
-  dnrQueue = run.catch(() => {});
+function enqueue(task) {
+  const run = stateQueue.then(task, task);
+  stateQueue = run.catch(() => {});
   return run;
 }
 
-function syncDnrRule(isWide, userExcludedDomains) {
-  return enqueueDnr(async () => {
-    if (isWide) {
-      await chrome.declarativeNetRequest.updateDynamicRules({
-        removeRuleIds: [DESKTOP_RULE_ID],
-        addRules: [
-          {
-            id: DESKTOP_RULE_ID,
-            priority: 1,
-            action: {
-              type: "modifyHeaders",
-              requestHeaders: [
-                {
-                  header: "User-Agent",
-                  operation: "set",
-                  value: DESKTOP_UA
-                },
-                {
-                  header: "Sec-CH-UA-Mobile",
-                  operation: "set",
-                  value: "?0"
-                },
-                {
-                  header: "Sec-CH-UA-Platform",
-                  operation: "set",
-                  value: '"Linux"'
-                }
-              ]
-            },
-            condition: {
-              resourceTypes: ["main_frame", "sub_frame"],
-              excludedRequestDomains: getEffectiveExcludedDomains(userExcludedDomains)
-            }
-          }
-        ]
-      });
-    } else {
-      await chrome.declarativeNetRequest.updateDynamicRules({
-        removeRuleIds: [DESKTOP_RULE_ID]
-      });
+async function isDesktopActive() {
+  const rules = await chrome.declarativeNetRequest.getDynamicRules();
+  return Array.isArray(rules) && rules.some((rule) => rule.id === DESKTOP_RULE_ID);
+}
+
+function excludeMatchPatterns(domains) {
+  const patterns = [];
+  for (const domain of domains) {
+    patterns.push(`*://${domain}/*`);
+    if (!/^\d+\.\d+\.\d+\.\d+$/.test(domain)) {
+      patterns.push(`*://*.${domain}/*`);
     }
+  }
+  return patterns;
+}
+
+// Page scripts read navigator.userAgent, not request headers. Without this a
+// site can get desktop HTML, see a phone in JavaScript and redirect forever.
+async function syncUserAgentScript(isWide, excludedDomains) {
+  if (!chrome.scripting || !chrome.scripting.registerContentScripts) {
+    return;
+  }
+  try {
+    const existing = await chrome.scripting.getRegisteredContentScripts({
+      ids: [UA_SCRIPT_ID]
+    });
+    if (existing.length > 0) {
+      await chrome.scripting.unregisterContentScripts({ ids: [UA_SCRIPT_ID] });
+    }
+    if (isWide) {
+      await chrome.scripting.registerContentScripts([
+        {
+          id: UA_SCRIPT_ID,
+          js: ["desktop-ua.js"],
+          matches: ["http://*/*", "https://*/*"],
+          excludeMatches: excludeMatchPatterns(excludedDomains),
+          runAt: "document_start",
+          allFrames: true,
+          world: "MAIN"
+        }
+      ]);
+    }
+  } catch (error) {
+    console.warn("Fold Desktop Auto: could not update the page script", error);
+  }
+}
+
+// Call only from inside enqueue().
+async function applyMode(isWide, userExcludedDomains) {
+  const excluded = getEffectiveExcludedDomains(userExcludedDomains);
+  await syncUserAgentScript(isWide, excluded);
+  if (!isWide) {
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: [DESKTOP_RULE_ID]
+    });
+    return;
+  }
+  await chrome.declarativeNetRequest.updateDynamicRules({
+    removeRuleIds: [DESKTOP_RULE_ID],
+    addRules: [
+      {
+        id: DESKTOP_RULE_ID,
+        priority: 1,
+        action: {
+          type: "modifyHeaders",
+          requestHeaders: [
+            { header: "User-Agent", operation: "set", value: desktopUserAgent() },
+            { header: "Sec-CH-UA-Mobile", operation: "set", value: "?0" },
+            { header: "Sec-CH-UA-Platform", operation: "set", value: '"Linux"' },
+            { header: "Sec-CH-UA-Model", operation: "remove" },
+            { header: "Sec-CH-UA-Platform-Version", operation: "remove" }
+          ]
+        },
+        condition: {
+          resourceTypes: ["main_frame", "sub_frame"],
+          excludedRequestDomains: excluded
+        }
+      }
+    ]
   });
 }
 
@@ -235,65 +286,83 @@ async function handleViewportState(message, sender) {
   }
 
   const isWide = Boolean(message.isWide);
-  const newMode = isWide ? "wide" : "narrow";
-  const hasFocusedInput = Boolean(message.hasFocusedInput);
+  const visible = Boolean(message.visible);
   const tabKey = tabStateKey(tabId);
+  const postKey = postStateKey(tabId);
 
   const settings = await getSettings();
-  const sessionData = await chrome.storage.session.get(tabKey);
-  const prevState = sessionData[tabKey];
+  const active = await isDesktopActive();
+  const sessionData = await chrome.storage.session.get([tabKey, postKey]);
+  const prevState = sessionData[tabKey] || {};
+  const now = Date.now();
 
-  // Ensure DNR rules reflect the new state before any reload fires.
-  await syncDnrRule(isWide, settings.excludedDomains);
+  // A new document has not been told what it was requested with yet. After our
+  // own reload that is the mode we reloaded into, even if you folded again
+  // while it was loading. Otherwise it is whatever rule is active now.
+  const isNewDocument = typeof message.loadedWide !== "boolean";
+  const pending =
+    prevState.pending && now - prevState.pending.savedAt <= PENDING_RELOAD_TTL_MS
+      ? prevState.pending
+      : null;
+  const loadedWide = isNewDocument
+    ? pending
+      ? pending.wide
+      : active
+    : message.loadedWide;
 
-  const modeChanged = Boolean(prevState && prevState.mode && prevState.mode !== newMode);
+  // Only the tab on screen may change the rule: background tabs can hold
+  // stale measurements.
+  if (visible && active !== isWide) {
+    await applyMode(isWide, settings.excludedDomains);
+  }
+
   const hostname = extractHttpHostname(message.url || (sender.tab ? sender.tab.url : ""));
   const currentSiteKey = registrableSiteKey(hostname);
   const excluded = isHostnameExcluded(
     hostname,
     getEffectiveExcludedDomains(settings.excludedDomains)
   );
-  const allowedSite = !excluded;
-  const notTyping = !hasFocusedInput;
-  const now = Date.now();
-  const cooldownOk =
-    !prevState ||
-    !prevState.lastReloadAt ||
-    now - prevState.lastReloadAt >= RELOAD_COOLDOWN_MS;
 
-  const shouldReload = modeChanged && allowedSite && notTyping && cooldownOk;
+  const recentReloads = (prevState.reloads || []).filter(
+    (at) => now - at < RELOAD_WINDOW_MS
+  );
 
+  const mismatch = !excluded && loadedWide !== isWide;
+  const shouldReload =
+    mismatch &&
+    visible &&
+    Boolean(message.canReload) &&
+    // Reloading a form result could submit the form a second time.
+    !sessionData[postKey] &&
+    // Last line of defence against a reload loop.
+    recentReloads.length < MAX_RELOADS_PER_WINDOW;
+
+  const nextState = { reloads: recentReloads, deferred: mismatch && !shouldReload };
   let restoreScroll = null;
-  if (!shouldReload && prevState && prevState.pendingScroll) {
-    const pending = prevState.pendingScroll;
-    const withinTtl = now - pending.savedAt <= SCROLL_RESTORE_TTL_MS;
+
+  let anchor = null;
+  if (pending) {
     const sameSite =
       !pending.siteKey || !currentSiteKey || pending.siteKey === currentSiteKey;
-    if (withinTtl && sameSite) {
-      restoreScroll = pending.anchor;
-    }
+    anchor = sameSite ? pending.anchor : null;
   }
 
-  let nextPendingScroll = null;
   if (shouldReload) {
-    const anchor = normalizeScrollAnchor(message.scrollAnchor);
-    nextPendingScroll = anchor
-      ? { anchor, savedAt: now, siteKey: currentSiteKey }
-      : null;
+    nextState.reloads = [...recentReloads, now];
+    nextState.pending = {
+      wide: isWide,
+      anchor: normalizeScrollAnchor(message.scrollAnchor) || anchor,
+      savedAt: now,
+      siteKey: currentSiteKey
+    };
+  } else if (isNewDocument) {
+    restoreScroll = anchor;
+  } else if (pending) {
+    // The old page is still on screen while the reload loads.
+    nextState.pending = pending;
   }
 
-  const nextTabState = {
-    mode: newMode,
-    lastReloadAt: shouldReload ? now : (prevState && prevState.lastReloadAt) || 0
-  };
-  if (nextPendingScroll) {
-    nextTabState.pendingScroll = nextPendingScroll;
-  }
-
-  await chrome.storage.session.set({
-    [tabKey]: nextTabState,
-    [GLOBAL_MODE_KEY]: newMode
-  });
+  await chrome.storage.session.set({ [tabKey]: nextState });
 
   if (shouldReload) {
     try {
@@ -305,7 +374,7 @@ async function handleViewportState(message, sender) {
 
   return {
     ok: true,
-    mode: newMode,
+    loadedWide,
     reloaded: shouldReload,
     ...(restoreScroll ? { restoreScroll } : {})
   };
@@ -334,29 +403,14 @@ async function handleSetSiteEnabled(message) {
 
   const tabId = message.tabId;
   const hasTabId = typeof tabId === "number" && tabId >= 0;
-  const sessionKeys = [GLOBAL_MODE_KEY];
-  if (hasTabId) {
-    sessionKeys.push(tabStateKey(tabId));
-  }
-  const sessionData = await chrome.storage.session.get(sessionKeys);
-  const tabState = hasTabId ? sessionData[tabStateKey(tabId)] : null;
-  const isWide =
-    tabState && tabState.mode
-      ? tabState.mode === "wide"
-      : sessionData[GLOBAL_MODE_KEY] === "wide";
+  const isWide = await isDesktopActive();
 
-  // Ensure DNR rules reflect the updated exclusion list before any reload fires.
-  await syncDnrRule(isWide, nextExcluded);
+  // Ensure the rule reflects the new exclusion list before any reload fires.
+  await applyMode(isWide, nextExcluded);
 
   let reloaded = false;
   if (hasTabId && isWide) {
-    const now = Date.now();
-    await chrome.storage.session.set({
-      [tabStateKey(tabId)]: {
-        mode: tabState && tabState.mode ? tabState.mode : "wide",
-        lastReloadAt: now
-      }
-    });
+    await chrome.storage.session.remove(tabStateKey(tabId));
     try {
       await chrome.tabs.reload(tabId, { bypassCache: false });
       reloaded = true;
@@ -375,26 +429,25 @@ async function handleSetSiteEnabled(message) {
 }
 
 async function handleGetStatus(tabId) {
-  const keys = [GLOBAL_MODE_KEY];
   const hasTabId = typeof tabId === "number" && tabId >= 0;
-  if (hasTabId) {
-    keys.push(tabStateKey(tabId));
-  }
-
-  const [sessionData, rules] = await Promise.all([
-    chrome.storage.session.get(keys),
-    chrome.declarativeNetRequest.getDynamicRules()
-  ]);
-
+  const sessionData = hasTabId
+    ? await chrome.storage.session.get(tabStateKey(tabId))
+    : {};
   const tabState = hasTabId ? sessionData[tabStateKey(tabId)] : null;
-  const ruleActive = Array.isArray(rules) && rules.some((rule) => rule.id === DESKTOP_RULE_ID);
 
   return {
     ok: true,
-    tabMode: tabState && tabState.mode ? tabState.mode : null,
-    globalMode: sessionData[GLOBAL_MODE_KEY] || null,
-    ruleActive
+    ruleActive: await isDesktopActive(),
+    deferred: Boolean(tabState && tabState.deferred)
   };
+}
+
+// Re-applies the current mode after an update, restart or settings change.
+function refreshMode() {
+  return enqueue(async () => {
+    const settings = await getSettings();
+    await applyMode(await isDesktopActive(), settings.excludedDomains);
+  }).catch(() => {});
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -402,44 +455,53 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  let task = null;
   if (message.type === "VIEWPORT_STATE") {
-    handleViewportState(message, sender)
-      .then(sendResponse)
-      .catch((error) => sendResponse({ ok: false, error: String(error) }));
-    return true;
+    task = () => handleViewportState(message, sender);
+  } else if (message.type === "SET_SITE_ENABLED") {
+    task = () => handleSetSiteEnabled(message);
+  } else if (message.type === "GET_STATUS") {
+    task = () => handleGetStatus(message.tabId);
+  }
+  if (!task) {
+    return false;
   }
 
-  if (message.type === "SET_SITE_ENABLED") {
-    handleSetSiteEnabled(message)
-      .then(sendResponse)
-      .catch((error) => sendResponse({ ok: false, error: String(error) }));
-    return true;
-  }
-
-  if (message.type === "GET_STATUS") {
-    handleGetStatus(message.tabId)
-      .then(sendResponse)
-      .catch((error) => sendResponse({ ok: false, error: String(error) }));
-    return true;
-  }
-
-  return false;
+  enqueue(task)
+    .then(sendResponse)
+    .catch((error) => sendResponse({ ok: false, error: String(error) }));
+  return true;
 });
 
+if (chrome.webRequest) {
+  chrome.webRequest.onBeforeRequest.addListener(
+    (details) => {
+      if (details.tabId >= 0) {
+        enqueue(() =>
+          chrome.storage.session.set({
+            [postStateKey(details.tabId)]: details.method === "POST"
+          })
+        ).catch(() => {});
+      }
+    },
+    { urls: ["<all_urls>"], types: ["main_frame"] }
+  );
+}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
-  chrome.storage.session.remove(tabStateKey(tabId)).catch(() => {});
+  chrome.storage.session
+    .remove([tabStateKey(tabId), postStateKey(tabId)])
+    .catch(() => {});
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== "local" || !changes.excludedDomains) {
-    return;
+  if (areaName === "local" && changes.excludedDomains) {
+    refreshMode();
   }
-  Promise.all([getSettings(), chrome.storage.session.get(GLOBAL_MODE_KEY)])
-    .then(([settings, sessionData]) => {
-      const isWide = sessionData[GLOBAL_MODE_KEY] === "wide";
-      return syncDnrRule(isWide, settings.excludedDomains);
-    })
-    .catch(() => {});
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  refreshMode();
 });
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -457,6 +519,7 @@ chrome.runtime.onInstalled.addListener(() => {
         await chrome.storage.local.set(updates);
       }
       await chrome.storage.local.remove("enabled");
+      await refreshMode();
     })
     .catch(() => {});
 });

@@ -157,16 +157,15 @@
         statusBadge.dataset.state = "off";
         return;
       }
-      const mode = response.tabMode || response.globalMode;
-      if (mode === "wide") {
-        statusBadge.textContent = "Desktop headers (wide)";
-        statusBadge.dataset.state = "wide";
-      } else if (mode === "narrow") {
-        statusBadge.textContent = "Mobile headers (narrow)";
-        statusBadge.dataset.state = "narrow";
-      } else {
-        statusBadge.textContent = "Standby";
+      if (response.deferred) {
+        statusBadge.textContent = "Reload to apply";
         statusBadge.dataset.state = "off";
+      } else if (response.ruleActive) {
+        statusBadge.textContent = "Desktop (wide)";
+        statusBadge.dataset.state = "wide";
+      } else {
+        statusBadge.textContent = "Mobile (narrow)";
+        statusBadge.dataset.state = "narrow";
       }
     });
   }

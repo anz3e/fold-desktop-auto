@@ -1,12 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Fold Desktop Auto",
-  "version": "1.1.0",
-  "description": "Automatically switches between desktop and mobile request headers on foldable screens based on viewport width.",
+  "version": "1.2.0",
+  "description": "Automatically switches between desktop and mobile mode on foldable screens based on screen width.",
   "permissions": [
     "declarativeNetRequest",
+    "scripting",
     "storage",
-    "tabs"
+    "tabs",
+    "webRequest"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -22,7 +24,7 @@
       "js": [
         "content.js"
       ],
-      "run_at": "document_idle",
+      "run_at": "document_start",
       "all_frames": false
     }
   ],
